@@ -2680,6 +2680,54 @@ class TestBatchDeliveries(TestFeedExportBase):
         data = await self.exported_data(items, settings)
         assert len(items) == len(data["json"])
 
+    @coroutine_test
+    async def test_batch_id_resume_with_jobdir(self):
+        """batch_id should resume from the last value when JOBDIR is set."""
+        items = [
+            self.MyItem({"foo": "bar1", "egg": "spam1"}),
+            self.MyItem({"foo": "bar2", "egg": "spam2"}),
+        ]
+        out_dir = Path(self.temp_dir) / "output"
+        jobdir = Path(self.temp_dir) / "jobdir"
+        jobdir.mkdir()
+        uri_template = out_dir / "%(batch_id)d"
+
+        settings = {
+            "FEEDS": {
+                build_url(str(uri_template)): {"format": "json"},
+            },
+            "FEED_EXPORT_BATCH_ITEM_COUNT": 1,
+            "JOBDIR": str(jobdir),
+        }
+
+        # First run
+        class Spider1(scrapy.Spider):
+            name = "testspider"
+
+            def parse(self, response):
+                yield from items
+
+        Spider1.start_urls = [self.mockserver.url("/")]
+        crawler1 = get_crawler(Spider1, settings)
+        await crawler1.crawl_async()
+
+        first_files = sorted(f.name for f in out_dir.iterdir())
+        assert first_files == ["1", "2"]
+
+        # Second run with same JOBDIR
+        class Spider2(scrapy.Spider):
+            name = "testspider"
+
+            def parse(self, response):
+                yield from items
+
+        Spider2.start_urls = [self.mockserver.url("/")]
+        crawler2 = get_crawler(Spider2, settings)
+        await crawler2.crawl_async()
+
+        all_files = sorted(f.name for f in out_dir.iterdir())
+        assert all_files == ["1", "2", "3", "4"]
+
     @inline_callbacks_test
     def test_stats_batch_file_success(self):
         settings = {

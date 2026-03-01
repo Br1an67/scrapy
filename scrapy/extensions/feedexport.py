@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import pickle
 import re
 import sys
 import warnings
@@ -32,6 +33,7 @@ from scrapy.utils.asyncio import is_asyncio_available
 from scrapy.utils.conf import feed_complete_default_values_from_settings
 from scrapy.utils.defer import deferred_from_coro, ensure_awaitable
 from scrapy.utils.ftp import ftp_store_file
+from scrapy.utils.job import job_dir
 from scrapy.utils.misc import build_from_crawler, load_object
 from scrapy.utils.python import without_none_values
 
@@ -446,6 +448,8 @@ class FeedExporter:
         self.slots: list[FeedSlot] = []
         self.filters: dict[str, ItemFilter] = {}
         self._pending_close_coros: list[Coroutine[Any, Any, None]] = []
+        self._jobdir: str | None = job_dir(crawler.settings)
+        self._batch_ids: dict[str, int] = {}
 
         if not self.settings["FEEDS"] and not self.settings["FEED_URI"]:
             raise NotConfigured
@@ -492,11 +496,15 @@ class FeedExporter:
                 raise NotConfigured
 
     def open_spider(self, spider: Spider) -> None:
+        self._batch_ids = self._load_batch_ids()
         for uri, feed_options in self.feeds.items():
-            uri_params = self._get_uri_params(spider, feed_options["uri_params"])
+            initial_batch_id = self._get_saved_batch_id(spider, uri) + 1
+            uri_params = self._get_uri_params(
+                spider, feed_options["uri_params"], initial_batch_id=initial_batch_id
+            )
             self.slots.append(
                 self._start_new_batch(
-                    batch_id=1,
+                    batch_id=initial_batch_id,
                     uri=uri % uri_params,
                     feed_options=feed_options,
                     spider=spider,
@@ -505,6 +513,14 @@ class FeedExporter:
             )
 
     async def close_spider(self, spider: Spider) -> None:
+        for slot in self.slots:
+            if slot.itemcount:
+                self._batch_ids[slot.uri_template] = slot.batch_id
+            elif slot.batch_id > 1:
+                # Empty trailing batch created by item_scraped; the real
+                # last batch that had items was the previous one.
+                self._batch_ids[slot.uri_template] = slot.batch_id - 1
+        self._persist_batch_ids()
         self._pending_close_coros.extend(
             self._close_slot(slot, spider) for slot in self.slots
         )
@@ -617,9 +633,10 @@ class FeedExporter:
                     spider, self.feeds[slot.uri_template]["uri_params"], slot
                 )
                 self._pending_close_coros.append(self._close_slot(slot, spider))
+                new_batch_id = slot.batch_id + 1
                 slots.append(
                     self._start_new_batch(
-                        batch_id=slot.batch_id + 1,
+                        batch_id=new_batch_id,
                         uri=slot.uri_template % uri_params,
                         feed_options=self.feeds[slot.uri_template],
                         spider=spider,
@@ -692,6 +709,8 @@ class FeedExporter:
         spider: Spider,
         uri_params_function: str | UriParamsCallableT | None,
         slot: FeedSlot | None = None,
+        *,
+        initial_batch_id: int | None = None,
     ) -> dict[str, Any]:
         params = {}
         for k in dir(spider):
@@ -699,7 +718,10 @@ class FeedExporter:
         utc_now = datetime.now(tz=timezone.utc)
         params["time"] = utc_now.replace(microsecond=0).isoformat().replace(":", "-")
         params["batch_time"] = utc_now.isoformat().replace(":", "-")
-        params["batch_id"] = slot.batch_id + 1 if slot is not None else 1
+        if initial_batch_id is not None:
+            params["batch_id"] = initial_batch_id
+        else:
+            params["batch_id"] = slot.batch_id + 1 if slot is not None else 1
         uripar_function: UriParamsCallableT = (
             load_object(uri_params_function)
             if uri_params_function
@@ -714,3 +736,30 @@ class FeedExporter:
             feed_options.get("item_filter", ItemFilter)
         )
         return item_filter_class(feed_options)
+
+    _BATCH_IDS_FILENAME = "feed_batch_ids"
+
+    @property
+    def _batch_ids_path(self) -> Path | None:
+        if self._jobdir:
+            return Path(self._jobdir) / self._BATCH_IDS_FILENAME
+        return None
+
+    def _load_batch_ids(self) -> dict[str, int]:
+        """Load saved batch ids from JOBDIR, if available."""
+        path = self._batch_ids_path
+        if path and path.exists():
+            with path.open("rb") as f:
+                return pickle.load(f)  # noqa: S301
+        return {}
+
+    def _get_saved_batch_id(self, spider: Spider, uri_template: str) -> int:
+        """Return the last batch_id used for *uri_template*, or 0 if none."""
+        return self._batch_ids.get(uri_template, 0)
+
+    def _persist_batch_ids(self) -> None:
+        """Write batch ids to JOBDIR."""
+        path = self._batch_ids_path
+        if path and self._batch_ids:
+            with path.open("wb") as f:
+                pickle.dump(self._batch_ids, f, protocol=4)
