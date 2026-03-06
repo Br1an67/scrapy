@@ -57,6 +57,7 @@ class ScrapyClientContextFactory(BrowserLikePolicyForHTTPS):
     ):
         super().__init__(*args, **kwargs)
         self._ssl_method: int = method
+        self._context_options_set: bool = False
         self.tls_verbose_logging: bool = tls_verbose_logging
         self.tls_ciphers: AcceptableCiphers
         if tls_ciphers:
@@ -105,7 +106,9 @@ class ScrapyClientContextFactory(BrowserLikePolicyForHTTPS):
     # e.g. connectSSL()
     def getContext(self, hostname: Any = None, port: Any = None) -> SSL.Context:
         ctx: SSL.Context = self.getCertificateOptions().getContext()
-        ctx.set_options(0x4)  # OP_LEGACY_SERVER_CONNECT
+        if not self._context_options_set:
+            ctx.set_options(0x4)  # OP_LEGACY_SERVER_CONNECT
+            self._context_options_set = True
         return ctx
 
     def creatorForNetloc(self, hostname: bytes, port: int) -> ClientTLSOptions:
